@@ -173,6 +173,7 @@ class VaultIndex:
         self.note_count = 0
         self.built_at = ""
         self.embed_error = ""
+        self.embedded_new = 0
 
     # ---------------------------------------------------------------- building
 
@@ -193,7 +194,15 @@ class VaultIndex:
             h.update(f"{p}:{st.st_mtime_ns}:{st.st_size}".encode())
         return h.hexdigest()
 
-    def build(self, use_cache: bool = True) -> None:
+    def build(self, with_embeddings: bool = True) -> None:
+        """Chunk every note and build the keyword channel. Embeddings optional.
+
+        Stage 2.1 (2026-12-03): the gateway used to embed the whole vault before
+        it would answer anything - about 450 s for 127 notes - so a vault that
+        had changed held every Claude session at the door for minutes. Now the
+        keyword channel is built here in seconds and the embedding channel is
+        built separately, by build_embeddings(), in the background.
+        """
         if not self.root.is_dir():
             raise FileNotFoundError(f"vault not found at {self.root}")
 
@@ -203,20 +212,28 @@ class VaultIndex:
             self.chunks.extend(split_note(p, self.root))
         for c in self.chunks:
             self.df.update(set(c.tokens))
-
-        fp = self.fingerprint()
-        if use_cache and self._load_cache(fp):
-            self.embeddings_ready = True
-        else:
-            self._build_embeddings()
-            if self.embeddings_ready:
-                self._save_cache(fp)
+        if with_embeddings:
+            self.build_embeddings()
         self.built_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
-    def _build_embeddings(self) -> None:
-        batch = EMBED_BATCH
-        for i in range(0, len(self.chunks), batch):
-            group = self.chunks[i:i + batch]
+    @staticmethod
+    def _chunk_key(c: "Chunk") -> str:
+        return hashlib.sha256(
+            f"{EMBED_MODEL}\n{c.heading}\n{c.text[:2000]}".encode("utf-8")
+        ).hexdigest()
+
+    def build_embeddings(self) -> None:
+        """Embed only chunks whose text is not already in the cache.
+
+        The cache is keyed by each chunk's own text, not by a fingerprint of the
+        whole vault, so one changed note costs one note's embeddings instead of
+        a full rebuild. Vectors are never invented: if Ollama fails, the index
+        says DEGRADED and the keyword channel carries on alone.
+        """
+        cache = self._load_cache()
+        missing = [c for c in self.chunks if self._chunk_key(c) not in cache]
+        for i in range(0, len(missing), EMBED_BATCH):
+            group = missing[i:i + EMBED_BATCH]
             vecs = embed([f"{c.heading}\n{c.text[:2000]}" for c in group])
             if vecs is None:
                 self.embeddings_ready = False
@@ -224,36 +241,38 @@ class VaultIndex:
                     f"ollama at {OLLAMA_URL} did not return embeddings for "
                     f"model {EMBED_MODEL!r}"
                 )
+                self._save_cache(cache)  # keep what was already paid for
                 return
             for c, v in zip(group, vecs):
-                c.embedding = v
-        self.embeddings_ready = True
+                cache[self._chunk_key(c)] = v
+            if (i // EMBED_BATCH) % 25 == 24:
+                self._save_cache(cache)  # progress survives a stopped gateway
+        for c in self.chunks:
+            c.embedding = cache.get(self._chunk_key(c))
+        self.embeddings_ready = all(c.embedding for c in self.chunks)
+        self.embedded_new = len(missing)
+        live = {self._chunk_key(c) for c in self.chunks}
+        self._save_cache({k: v for k, v in cache.items() if k in live})
 
-    def _load_cache(self, fp: str) -> bool:
+    def _load_cache(self) -> dict[str, list[float]]:
         try:
             data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
-        if data.get("fingerprint") != fp or data.get("model") != EMBED_MODEL:
-            return False
-        vecs = data.get("embeddings") or []
-        if len(vecs) != len(self.chunks):
-            return False
-        for c, v in zip(self.chunks, vecs):
-            c.embedding = v
-        return True
+            return {}
+        if data.get("format") != "per-chunk-v1":
+            return {}  # the old whole-vault format cannot be reused
+        return data.get("vectors") or {}
 
-    def _save_cache(self, fp: str) -> None:
+    def _save_cache(self, cache: dict[str, list[float]]) -> None:
         try:
             CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            CACHE_PATH.write_text(
-                json.dumps({
-                    "fingerprint": fp,
-                    "model": EMBED_MODEL,
-                    "embeddings": [c.embedding for c in self.chunks],
-                }),
+            tmp = CACHE_PATH.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"format": "per-chunk-v1", "model": EMBED_MODEL,
+                            "vectors": cache}),
                 encoding="utf-8",
             )
+            tmp.replace(CACHE_PATH)
         except OSError:
             pass  # a cache miss costs time, never correctness
 

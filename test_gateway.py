@@ -105,6 +105,12 @@ async def run() -> None:
                 stamp.get("early_exit_taken") is False,
                 stamp.get("vault_stage", ""),
             )
+            sync = stamp.get("vault_sync") or {}
+            check(
+                "vault is current with GitHub",
+                sync.get("status") == "current-with-github" and sync.get("behind_github") == "0",
+                f"{sync.get('status')} head={sync.get('head')} behind={sync.get('behind_github')}",
+            )
             check(
                 "absence is a value, never an empty string",
                 status != "" and status is not None,
@@ -112,6 +118,16 @@ async def run() -> None:
 
             # A real vault question must retrieve, and nonsense must not.
             # Both directions, because either one alone can pass by accident.
+            # The embedding channel builds in the background. Wait for it, up
+            # to 15 minutes, rather than judge retrieval on half of it.
+            import time as _t
+            deadline = _t.monotonic() + 900
+            emb = stamp.get("vault_embeddings")
+            while emb != "ready" and _t.monotonic() < deadline:
+                await anyio.sleep(10)
+                emb = _stamp_of(await session.call_tool(probe, {})).get("vault_embeddings")
+            check("embedding channel ready", emb == "ready", str(emb))
+
             probe_read = "desktop-commander__read_file"
             if probe_read in names:
                 hit = await session.call_tool(

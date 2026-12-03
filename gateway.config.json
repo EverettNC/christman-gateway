@@ -1,14 +1,20 @@
 {
-  "_comment": "Downstream roster for christman-gateway. Copied verbatim from ~/.claude.json mcpServers on 2026-08-20. Stage 1 fronts stdio servers only; claude-design is http+oauth and is deliberately absent until the gateway speaks that transport.",
+  "_comment": "Downstream roster for christman-gateway. desktop-commander, tcap-computeV and aws-mcp copied from ~/.claude.json mcpServers on 2026-08-20. derek-c moved here from ~/.mcp.json on 2026-12-03, so it starts only behind the gateway. Stage 1 fronts stdio servers only; http servers and claude.ai connectors cannot pass through it.",
   "downstream": {
     "desktop-commander": {
       "command": "npx",
-      "args": ["-y", "@wonderwhy-er/desktop-commander@latest"],
+      "args": [
+        "-y",
+        "@wonderwhy-er/desktop-commander@latest"
+      ],
       "env": {}
     },
     "tcap-computeV": {
       "command": "python3",
-      "args": ["-m", "tcap_computev.mcp_server"],
+      "args": [
+        "-m",
+        "tcap_computev.mcp_server"
+      ],
       "env": {
         "TCAPV_WORKSPACE": "/Users/EverettN/Documents/Obsidian_Vault",
         "TCAPV_ALLOWED_ROOT": "/Users/EverettN",
@@ -24,6 +30,16 @@
         "INSTALL_SOURCE=aws-cli"
       ],
       "env": {}
+    },
+    "derek-c": {
+      "command": "/bin/bash",
+      "args": [
+        "/Users/EverettN/DerekMCPServer/start_derek.sh"
+      ],
+      "env": {
+        "OLLAMA_HOST": "localhost:11434",
+        "OLLAMA_MODEL": "qwen2.5-coder:32b"
+      }
     }
   }
 }

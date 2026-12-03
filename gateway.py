@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 from contextlib import AsyncExitStack
@@ -51,10 +52,10 @@ from mcp.client.stdio import stdio_client
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from vault import VaultIndex, build_query, STATUS_UNAVAILABLE
+from vault import VaultIndex, VAULT_PATH, build_query, STATUS_UNAVAILABLE
 
 GATEWAY_NAME = "christman-gateway"
-GATEWAY_VERSION = "0.2.0-stage2"
+GATEWAY_VERSION = "0.2.1-stage2"
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("CG_CONFIG", HERE / "gateway.config.json"))
 LOG_PATH = Path(
@@ -68,6 +69,14 @@ SEP = "__"
 # allowed to stop the call are three different facts and must never look alike.
 EXIT_ENABLED = os.environ.get("CG_EXIT", "off").lower() in {"on", "1", "true"}
 STAGE_NOTE = "stage 2: retrieval live, early exit OFF (observe-only)"
+
+# Stage 2.1 (2026-12-03): the vault on this Mac is a git clone of
+# github.com/EverettNC/obsidvault. Cloud Claude sessions write to GitHub, so a
+# clone nobody pulls goes stale - on 2026-12-03 it was 12 commits behind and the
+# gateway could not see TCAP-V-0141 to 0151 at all. The gateway now pulls at
+# startup and every SYNC_MINUTES, and every result says which commit it searched.
+SYNC_MINUTES = float(os.environ.get("CG_SYNC_MINUTES", "5"))
+VAULT_SYNC: dict[str, Any] = {"status": "not-yet-synced"}
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -176,6 +185,11 @@ def vault_stamp(verdict: dict[str, Any]) -> types.TextContent:
         "vault_detail": verdict.get("vault_detail", ""),
         "vault_stage": STAGE_NOTE,
         "early_exit_taken": False,  # Stage 2 never exits. Stated, not implied.
+        "vault_sync": dict(VAULT_SYNC),
+        "vault_embeddings": (
+            "ready" if VAULT is not None and VAULT.embeddings_ready
+            else "building - keyword channel only until ready"
+        ),
     }
     for key in ("candidates", "near_misses"):
         hits = verdict.get(key) or []
@@ -292,46 +306,98 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.ContentB
     return list(result.content) + [vault_stamp(verdict)]
 
 
-def build_vault_index() -> None:
-    """Build the index at startup. A vault that will not index is named loudly
-    and the gateway still serves - a broken index must degrade the stamp, never
-    take the machine's hands away."""
+def _git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(VAULT_PATH), *args],
+        capture_output=True, text=True, timeout=90,
+    )
+
+
+def sync_vault() -> bool:
+    """Pull the vault from GitHub. Returns True if HEAD moved.
+
+    Fast-forward only: the gateway never merges, never resets and never
+    discards anyone's work. A pull that cannot fast-forward is reported loudly
+    in every stamp and the ledger, and the gateway keeps serving the vault it
+    has, saying exactly which commit that is (Rule 6).
+    """
+    before = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    try:
+        pulled = _git("pull", "--ff-only", "-q", "origin", "main")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        VAULT_SYNC.update(status="pull-failed", detail=f"{type(exc).__name__}: {exc}",
+                          head=before, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        log.error("vault pull failed: %s", exc)
+        ledger(event="vault_sync_failed", head=before, error=str(exc))
+        return False
+    after = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    behind = _git("rev-list", "--count", "HEAD..origin/main").stdout.strip()
+    if pulled.returncode != 0:
+        detail = (pulled.stderr or pulled.stdout).strip()[:300]
+        VAULT_SYNC.update(status="pull-failed", detail=detail, head=after,
+                          behind_github=behind, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        log.error("vault pull failed: %s", detail)
+        ledger(event="vault_sync_failed", head=after, error=detail)
+        return False
+    VAULT_SYNC.clear()
+    VAULT_SYNC.update(status="current-with-github", head=after, behind_github=behind,
+                      at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    if after != before:
+        log.info("vault pulled %s -> %s", before, after)
+        ledger(event="vault_synced", before=before, after=after)
+    return after != before
+
+
+def build_vault_index(with_embeddings: bool) -> None:
+    """Build an index and swap it in whole. A vault that will not index is
+    named loudly and the gateway still serves - a broken index must degrade
+    the stamp, never take the machine's hands away."""
     global VAULT, VAULT_ERROR
     started = time.monotonic()
     try:
         index = VaultIndex()
-        index.build()
+        index.build(with_embeddings=with_embeddings)
     except Exception as exc:
         VAULT_ERROR = f"{type(exc).__name__}: {exc}"
         log.error("vault index failed: %s", VAULT_ERROR)
         ledger(event="vault_index_failed", error=VAULT_ERROR)
         return
+    if VAULT is not None and VAULT.embeddings_ready and not index.embeddings_ready \
+            and not with_embeddings:
+        return  # never swap a full index for a keyword-only one
     VAULT = index
+    VAULT_ERROR = ""
     elapsed = round(time.monotonic() - started, 1)
-    if not index.embeddings_ready:
-        log.warning(
-            "vault index DEGRADED - keyword channel only: %s", index.embed_error
-        )
     log.info(
         "vault indexed - %d notes, %d chunks, channels=%s, %ss",
-        index.note_count,
-        len(index.chunks),
-        "keyword+embedding" if index.embeddings_ready else "keyword-only",
-        elapsed,
+        index.note_count, len(index.chunks),
+        "keyword+embedding" if index.embeddings_ready else "keyword-only", elapsed,
     )
     ledger(
-        event="vault_indexed",
-        notes=index.note_count,
-        chunks=len(index.chunks),
-        embeddings_ready=index.embeddings_ready,
-        embed_error=index.embed_error,
-        seconds=elapsed,
+        event="vault_indexed", notes=index.note_count, chunks=len(index.chunks),
+        embeddings_ready=index.embeddings_ready, embedded_new=index.embedded_new,
+        embed_error=index.embed_error, head=VAULT_SYNC.get("head"), seconds=elapsed,
     )
+
+
+async def keep_vault_current() -> None:
+    """Background: finish the embedding channel, then pull and re-index on a
+    timer. Runs in worker threads so no call ever waits on it."""
+    await anyio.to_thread.run_sync(build_vault_index, True)
+    seen = VAULT.fingerprint() if VAULT is not None else ""
+    while True:
+        await anyio.sleep(SYNC_MINUTES * 60)
+        await anyio.to_thread.run_sync(sync_vault)
+        now = await anyio.to_thread.run_sync(lambda: VaultIndex().fingerprint())
+        if now != seen:
+            await anyio.to_thread.run_sync(build_vault_index, True)
+            seen = now
 
 
 async def serve() -> None:
     servers = load_config()
-    build_vault_index()
+    sync_vault()
+    build_vault_index(False)  # seconds: keyword channel, so calls never wait
     if EXIT_ENABLED:
         # Stage 3 is not built. Refuse rather than pretend the flag does
         # something (Standing Order 1 - no stubs).
@@ -358,8 +424,11 @@ async def serve() -> None:
             tool_count=len(DOWN.tools),
             failed=DOWN.failed,
         )
-        async with stdio_server() as (read, write):
-            await app.run(read, write, app.create_initialization_options())
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(keep_vault_current)
+            async with stdio_server() as (read, write):
+                await app.run(read, write, app.create_initialization_options())
+            tg.cancel_scope.cancel()
 
 
 def main() -> None:
