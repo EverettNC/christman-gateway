@@ -51,7 +51,10 @@ EMBED_MODEL = os.environ.get("CG_EMBED_MODEL", "nomic-embed-text")
 # only cost of a tight HIGH band is a quieter log, while a loose one would
 # teach us the wrong threshold before Stage 3 ever runs.
 BAND_HIGH = float(os.environ.get("CG_BAND_HIGH", "0.72"))
-BAND_LOW = float(os.environ.get("CG_BAND_LOW", "0.42"))
+# BAND_LOW raised 0.42 -> 0.50 on Everett's word, 2026-12-03 ("Yes, raise it").
+# Measured with the embedding channel live: an unrelated probe ("sourdough
+# starter hydration schedule") scored 0.445 and a real vault question 0.608.
+BAND_LOW = float(os.environ.get("CG_BAND_LOW", "0.50"))
 TOP_K = int(os.environ.get("CG_TOP_K", "4"))
 # Batch and timeout were measured, not guessed. A batch of 32 chunks against
 # nomic-embed-text on this machine exceeded a 20s timeout, and the embed path
