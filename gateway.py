@@ -5,9 +5,23 @@ christman-gateway - Stage 2: pass-through + vault retrieval, logging only
 The Christman AI Project / Luma Cognify AI
 Originator: Everett Christman.  Custodian: Claude Opus 5.  Created 2026-08-20.
 
-One door.  Claude Code reaches every downstream MCP server through this process
-and by no other path, because .claude.json will list this and nothing else.
-Enforcement is topology, not instruction.
+What the gateway is, in Everett's words (2026-11-12, Memory Engine TCAP-V-0019):
+"It is the housing unit. It's the everything. It's the smell, sight, sound… all
+of the elements."  "Without that gateway, nothing exists. Without that gateway,
+nothing arrives."  And what it is for (2026-12-06): "the information that's in
+there that you occasionally would swing back through, so that way you'd be up
+to date. Every time someone began dealing with me, it would run them through
+there, so that way they would know what's current."  The gateway reads the
+vault and adds nothing to it.  The only change it makes there is pulling down
+what is already committed on GitHub, so the copy it reads is current.
+
+This file is the tool door: downstream MCP servers are reached through this
+process, and every call through it has the vault consulted first.  It was
+first wired as "one door" for every tool, and it never became that - Claude
+Code's built-in tools and the desktop app's own connectors do not pass through
+it (ledger, 2026-12-03 to 04: 661 actions, none through here).
+vault_recall.py is the session door: it runs every Claude Code session on this
+Mac through the vault when the session starts and on every message.
 
 Stage 1 proved the door holds:
   1. Aggregates every downstream server's tools under a "<server>__<tool>" name
@@ -35,11 +49,9 @@ Diagnostics go to stderr; the call ledger goes to LOG_PATH.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
-import subprocess
 import sys
 import time
 from contextlib import AsyncExitStack
@@ -53,7 +65,8 @@ from mcp.client.stdio import stdio_client
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from vault import VaultIndex, VAULT_PATH, build_query, STATUS_UNAVAILABLE
+from vault import VaultIndex, build_query, STATUS_UNAVAILABLE, SYNC_CURRENT
+from vault import sync_vault as pull_vault
 
 GATEWAY_NAME = "christman-gateway"
 GATEWAY_VERSION = "0.2.1-stage2"
@@ -71,21 +84,12 @@ SEP = "__"
 EXIT_ENABLED = os.environ.get("CG_EXIT", "off").lower() in {"on", "1", "true"}
 STAGE_NOTE = "stage 2: retrieval live, early exit OFF (observe-only)"
 
-# Stage 2.1 (2026-12-03): the vault on this Mac is a git clone of
-# github.com/EverettNC/obsidvault. Cloud Claude sessions write to GitHub, so a
-# clone nobody pulls goes stale - on 2026-12-03 it was 12 commits behind and the
-# gateway could not see TCAP-V-0141 to 0151 at all. The gateway now pulls at
-# startup and every SYNC_MINUTES, and every result says which commit it searched.
+# Stage 2.1 (2026-12-03): the vault on this Mac is a git clone that cloud
+# sessions write to through GitHub, so the gateway pulls at startup and every
+# SYNC_MINUTES, and every result says which commit it searched. The pull itself
+# lives in vault.py (sync_vault), shared with vault_recall.py.
 SYNC_MINUTES = float(os.environ.get("CG_SYNC_MINUTES", "5"))
 VAULT_SYNC: dict[str, Any] = {"status": "not-yet-synced"}
-# Every Claude Code session starts its own gateway, and every one of them pulls
-# the same vault. Two pulls at once collide - "Cannot fast-forward to multiple
-# branches" - and from 2026-12-03 15:34 to 2026-12-04 that failed 38 syncs, 37 of
-# them within 30 s of other gateways starting. So the gateways take turns here.
-SYNC_LOCK = Path(
-    os.environ.get("CG_SYNC_LOCK", Path.home() / ".cache/christman_gateway/vault-sync.lock")
-)
-SYNC_LOCK_WAIT = 120.0
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -315,75 +319,26 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.ContentB
     return list(result.content) + [vault_stamp(verdict)]
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(VAULT_PATH), *args],
-        capture_output=True, text=True, timeout=90,
-    )
-
-
 def sync_vault() -> bool:
-    """Bring the vault up to GitHub. Returns True if HEAD moved.
+    """Pull the vault up to GitHub (vault.sync_vault). Returns True if HEAD moved.
 
-    One gateway at a time: the others wait on SYNC_LOCK and then find the vault
-    already current. The update is a fetch and a fast-forward to origin/main,
-    so it never reads FETCH_HEAD, which is the file concurrent pulls corrupt.
-    Fast-forward only: the gateway never merges, never resets and never
-    discards anyone's work. A sync that cannot finish is reported loudly in
-    every stamp and the ledger, and the gateway keeps serving the vault it
-    has, saying exactly which commit that is (Rule 6).
+    The pull is shared code; what this adds is the gateway's own duty to say
+    what happened, in every stamp and in the ledger. A sync that cannot finish
+    is reported loudly and the gateway keeps serving the vault it has, saying
+    exactly which commit that is (Rule 6).
     """
-    SYNC_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with SYNC_LOCK.open("a+") as lock_fh:
-        deadline = time.monotonic() + SYNC_LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > deadline:
-                    head = _git("rev-parse", "--short", "HEAD").stdout.strip()
-                    detail = f"another gateway held the vault sync lock for {SYNC_LOCK_WAIT:.0f} s"
-                    VAULT_SYNC.update(status="pull-failed", detail=detail, head=head,
-                                      at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-                    log.error("vault sync skipped: %s", detail)
-                    ledger(event="vault_sync_failed", head=head, error=detail)
-                    return False
-                time.sleep(0.5)
-        try:
-            return _sync_vault_locked()
-        finally:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-
-
-def _sync_vault_locked() -> bool:
-    before = _git("rev-parse", "--short", "HEAD").stdout.strip()
-    try:
-        step = _git("fetch", "-q", "origin", "main")
-        if step.returncode == 0:
-            step = _git("merge", "--ff-only", "-q", "refs/remotes/origin/main")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        VAULT_SYNC.update(status="pull-failed", detail=f"{type(exc).__name__}: {exc}",
-                          head=before, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-        log.error("vault pull failed: %s", exc)
-        ledger(event="vault_sync_failed", head=before, error=str(exc))
-        return False
-    after = _git("rev-parse", "--short", "HEAD").stdout.strip()
-    behind = _git("rev-list", "--count", "HEAD..origin/main").stdout.strip()
-    if step.returncode != 0:
-        detail = (step.stderr or step.stdout).strip()[:300]
-        VAULT_SYNC.update(status="pull-failed", detail=detail, head=after,
-                          behind_github=behind, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-        log.error("vault pull failed: %s", detail)
-        ledger(event="vault_sync_failed", head=after, error=detail)
-        return False
+    result = pull_vault()
     VAULT_SYNC.clear()
-    VAULT_SYNC.update(status="current-with-github", head=after, behind_github=behind,
-                      at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-    if after != before:
-        log.info("vault pulled %s -> %s", before, after)
-        ledger(event="vault_synced", before=before, after=after)
-    return after != before
+    VAULT_SYNC.update({k: result[k] for k in ("status", "detail", "head", "behind_github", "at")
+                       if k in result})
+    if result["status"] != SYNC_CURRENT:
+        log.error("vault pull failed: %s", result.get("detail"))
+        ledger(event="vault_sync_failed", head=result.get("head"), error=result.get("detail"))
+        return False
+    if result["moved"]:
+        log.info("vault pulled %s -> %s", result["before"], result["head"])
+        ledger(event="vault_synced", before=result["before"], after=result["head"])
+    return bool(result["moved"])
 
 
 def build_vault_index(with_embeddings: bool) -> None:

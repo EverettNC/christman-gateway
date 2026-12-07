@@ -25,11 +25,13 @@ caught. Stage 3 turns the exit on, once the log says it is safe to.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -56,6 +58,9 @@ BAND_HIGH = float(os.environ.get("CG_BAND_HIGH", "0.72"))
 # starter hydration schedule") scored 0.445 and a real vault question 0.608.
 BAND_LOW = float(os.environ.get("CG_BAND_LOW", "0.50"))
 TOP_K = int(os.environ.get("CG_TOP_K", "4"))
+# Distinct query terms below which a keyword match is scaled down - the reason
+# and the measurement are beside its use in VaultIndex._keyword_scores.
+MIN_TERMS = int(os.environ.get("CG_MIN_TERMS", "3"))
 # Batch and timeout were measured, not guessed. A batch of 32 chunks against
 # nomic-embed-text on this machine exceeded a 20s timeout, and the embed path
 # correctly refused to invent vectors and reported the whole index degraded.
@@ -78,6 +83,131 @@ _STOP = {
     "has", "had", "will", "would", "can", "could", "should", "there", "here",
     "what", "when", "which", "who", "how", "why", "all", "any", "one", "no",
 }
+
+
+# ------------------------------------------------- keeping the vault current
+#
+# The vault on this Mac is a git clone of Everett's vault repo on GitHub.
+# Cloud Claude sessions write to GitHub, so a clone nobody pulls goes stale -
+# on 2026-12-03 it was 12 commits behind and the gateway could not see
+# TCAP-V-0141 to 0151 at all. So the copy is pulled before it is read.
+#
+# Every Claude Code session starts its own gateway and its own recall hook,
+# and every one of them pulls the same vault. Two pulls at once collide -
+# "Cannot fast-forward to multiple branches" - and from 2026-12-03 15:34 to
+# 2026-12-04 that failed 38 syncs. So they take turns on SYNC_LOCK, and the
+# last attempt, good or bad, is written to SYNC_STAMP so the next one can see
+# how fresh the copy is without going to the network.
+#
+# This lived in gateway.py until 2026-12-06. It moved here so the gateway and
+# vault_recall.py pull through one piece of code, not two that can drift.
+SYNC_LOCK = Path(
+    os.environ.get("CG_SYNC_LOCK", Path.home() / ".cache/christman_gateway/vault-sync.lock")
+)
+SYNC_STAMP = Path(
+    os.environ.get("CG_SYNC_STAMP", Path.home() / ".cache/christman_gateway/vault-sync.json")
+)
+SYNC_LOCK_WAIT = 120.0
+SYNC_CURRENT = "current-with-github"
+SYNC_FAILED = "pull-failed"
+
+
+def _git(*args: str, timeout: float = 90) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(VAULT_PATH), *args],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def sync_vault(lock_wait: float = SYNC_LOCK_WAIT, timeout: float = 90) -> dict[str, Any]:
+    """Bring this Mac's vault up to GitHub. Returns what happened, as values.
+
+    status is "current-with-github" or "pull-failed"; head is the commit the
+    vault is at afterwards, before the one it was at, moved whether they
+    differ, behind_github how far it still trails when that is known, detail
+    the reason on a failure, at and epoch when it ran.
+
+    The update is a fetch and a fast-forward to origin/main, so it never reads
+    FETCH_HEAD, which is the file concurrent pulls corrupt. Fast-forward only:
+    it never merges, never resets and never discards anyone's work. It brings
+    in what is already committed on GitHub and writes nothing of its own. A
+    sync that cannot finish says so in its result; the caller keeps reading
+    the copy it has and says which commit that is (Rule 6).
+    """
+    SYNC_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with SYNC_LOCK.open("a+") as lock_fh:
+        deadline = time.monotonic() + lock_wait
+        while True:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return _record({
+                        "status": SYNC_FAILED,
+                        "detail": f"another process held the vault sync lock for {lock_wait:.0f} s",
+                        "head": _head(), "moved": False,
+                    })
+                time.sleep(0.5)
+        try:
+            return _record(_sync_locked(timeout))
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _head() -> str:
+    try:
+        return _git("rev-parse", "--short", "HEAD", timeout=15).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def _sync_locked(timeout: float) -> dict[str, Any]:
+    before = _head()
+    try:
+        step = _git("fetch", "-q", "origin", "main", timeout=timeout)
+        if step.returncode == 0:
+            step = _git("merge", "--ff-only", "-q", "refs/remotes/origin/main", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": SYNC_FAILED, "detail": f"{type(exc).__name__}: {exc}",
+                "head": before, "before": before, "moved": False}
+    after = _head()
+    try:
+        behind = _git("rev-list", "--count", "HEAD..origin/main", timeout=15).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        behind = "unknown"
+    result = {"head": after, "before": before, "moved": after != before,
+              "behind_github": behind}
+    if step.returncode != 0:
+        result.update(status=SYNC_FAILED, detail=(step.stderr or step.stdout).strip()[:300])
+    else:
+        result.update(status=SYNC_CURRENT)
+    return result
+
+
+def _record(result: dict[str, Any]) -> dict[str, Any]:
+    result.update(at=_now(), epoch=time.time())
+    try:
+        SYNC_STAMP.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SYNC_STAMP.with_name(f"{SYNC_STAMP.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(result), encoding="utf-8")
+        tmp.replace(SYNC_STAMP)
+    except OSError:
+        pass  # the stamp saves a trip to the network; losing it costs a pull, never a fact
+    return result
+
+
+def last_sync() -> dict[str, Any]:
+    """The last pull attempt by anyone on this Mac, or {} if none is recorded."""
+    try:
+        data = json.loads(SYNC_STAMP.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def tokenize(text: str) -> list[str]:
@@ -302,6 +432,20 @@ class VaultIndex:
             return {}
         n = max(len(self.chunks), 1)
 
+        # Coverage is only evidence when the query has terms to cover. Measured
+        # 2026-12-06, the day this index started reading Everett's messages: the
+        # one-word message "go" scored keyword 1.0 against a Session Ledger
+        # section and came back a HIT at 0.80; "yes do it" (one term, "yes")
+        # hit at 0.82 and "fix it" at 0.72 - coincidence shaped like an answer,
+        # on exactly the short replies he sends most. So below MIN_TERMS
+        # distinct terms the keyword score is scaled down in proportion. The
+        # embedding channel, which reads meaning rather than words, still
+        # speaks at full strength. MIN_TERMS = 3 is the chosen starting value:
+        # with it those three fall to no-match (0.39, 0.40, 0.48) while "Pulse
+        # Tether" (two terms) still comes back ambiguous at 0.67 with its own
+        # standing note among the four. The ledger says when to move it.
+        substance = min(1.0, len(set(q)) / MIN_TERMS)
+
         idf = {t: math.log(1 + n / (1 + self.df.get(t, 0))) for t in set(q)}
         total = sum(idf.values())
         if total <= 0:
@@ -318,15 +462,23 @@ class VaultIndex:
                 # the signal. Caps any single term's contribution at its idf.
                 s += w * min(1.0, (1 + math.log(tf)) / 3.0)
             if s > 0:
-                scores[i] = min(1.0, s / total)
+                scores[i] = min(1.0, s / total) * substance
         return scores
 
-    def _embed_scores(self, query: str) -> dict[int, float]:
+    def _embed_scores(self, query: str) -> dict[int, float] | None:
+        """None means the embedding channel did not run for this query.
+
+        That is a different fact from running and scoring nothing, and it used
+        to look the same: an index with every chunk embedded, asked a question
+        while Ollama was down, returned {} here and the detail still said
+        channels=keyword+embedding. Keyword-only absence reported as two-channel
+        absence is the Mandate 2 lie, so the caller now gets None and says so.
+        """
         if not self.embeddings_ready:
-            return {}
+            return None
         qv = embed([query])
         if not qv:
-            return {}
+            return None
         q = qv[0]
         return {
             i: cosine(q, c.embedding)
@@ -354,7 +506,8 @@ class VaultIndex:
             }
 
         kw = self._keyword_scores(text)
-        em = self._embed_scores(text)
+        em_ran = self._embed_scores(text)
+        em = em_ran if em_ran is not None else {}
 
         # Union, not intersection. One channel's miss can never produce an
         # absence on its own - that is Mandate 2 made mechanical.
@@ -388,13 +541,15 @@ class VaultIndex:
 
         detail = (
             f"top={top:.4f} bands=[{BAND_LOW},{BAND_HIGH}] "
-            f"channels={'keyword+embedding' if self.embeddings_ready else 'keyword-only'}"
+            f"channels={'keyword+embedding' if em_ran is not None else 'keyword-only'}"
         )
-        if not self.embeddings_ready:
+        if em_ran is None:
             # Stated, because keyword-only absence is exactly the lie Mandate 2
             # is about. The caller must be able to see that half the retrieval
             # was not running.
-            detail += f" DEGRADED: {self.embed_error or 'embeddings unavailable'}"
+            why = (self.embed_error or "embeddings unavailable") if not self.embeddings_ready \
+                else f"ollama at {OLLAMA_URL} did not embed this query"
+            detail += f" DEGRADED: {why}"
 
         return {
             "vault_status": status,
