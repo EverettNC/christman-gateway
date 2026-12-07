@@ -35,6 +35,7 @@ Diagnostics go to stderr; the call ledger goes to LOG_PATH.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -77,6 +78,14 @@ STAGE_NOTE = "stage 2: retrieval live, early exit OFF (observe-only)"
 # startup and every SYNC_MINUTES, and every result says which commit it searched.
 SYNC_MINUTES = float(os.environ.get("CG_SYNC_MINUTES", "5"))
 VAULT_SYNC: dict[str, Any] = {"status": "not-yet-synced"}
+# Every Claude Code session starts its own gateway, and every one of them pulls
+# the same vault. Two pulls at once collide - "Cannot fast-forward to multiple
+# branches" - and from 2026-12-03 15:34 to 2026-12-04 that failed 38 syncs, 37 of
+# them within 30 s of other gateways starting. So the gateways take turns here.
+SYNC_LOCK = Path(
+    os.environ.get("CG_SYNC_LOCK", Path.home() / ".cache/christman_gateway/vault-sync.lock")
+)
+SYNC_LOCK_WAIT = 120.0
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -314,16 +323,45 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 
 
 def sync_vault() -> bool:
-    """Pull the vault from GitHub. Returns True if HEAD moved.
+    """Bring the vault up to GitHub. Returns True if HEAD moved.
 
+    One gateway at a time: the others wait on SYNC_LOCK and then find the vault
+    already current. The update is a fetch and a fast-forward to origin/main,
+    so it never reads FETCH_HEAD, which is the file concurrent pulls corrupt.
     Fast-forward only: the gateway never merges, never resets and never
-    discards anyone's work. A pull that cannot fast-forward is reported loudly
-    in every stamp and the ledger, and the gateway keeps serving the vault it
+    discards anyone's work. A sync that cannot finish is reported loudly in
+    every stamp and the ledger, and the gateway keeps serving the vault it
     has, saying exactly which commit that is (Rule 6).
     """
+    SYNC_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with SYNC_LOCK.open("a+") as lock_fh:
+        deadline = time.monotonic() + SYNC_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+                    detail = f"another gateway held the vault sync lock for {SYNC_LOCK_WAIT:.0f} s"
+                    VAULT_SYNC.update(status="pull-failed", detail=detail, head=head,
+                                      at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+                    log.error("vault sync skipped: %s", detail)
+                    ledger(event="vault_sync_failed", head=head, error=detail)
+                    return False
+                time.sleep(0.5)
+        try:
+            return _sync_vault_locked()
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _sync_vault_locked() -> bool:
     before = _git("rev-parse", "--short", "HEAD").stdout.strip()
     try:
-        pulled = _git("pull", "--ff-only", "-q", "origin", "main")
+        step = _git("fetch", "-q", "origin", "main")
+        if step.returncode == 0:
+            step = _git("merge", "--ff-only", "-q", "refs/remotes/origin/main")
     except (OSError, subprocess.TimeoutExpired) as exc:
         VAULT_SYNC.update(status="pull-failed", detail=f"{type(exc).__name__}: {exc}",
                           head=before, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
@@ -332,8 +370,8 @@ def sync_vault() -> bool:
         return False
     after = _git("rev-parse", "--short", "HEAD").stdout.strip()
     behind = _git("rev-list", "--count", "HEAD..origin/main").stdout.strip()
-    if pulled.returncode != 0:
-        detail = (pulled.stderr or pulled.stdout).strip()[:300]
+    if step.returncode != 0:
+        detail = (step.stderr or step.stdout).strip()[:300]
         VAULT_SYNC.update(status="pull-failed", detail=detail, head=after,
                           behind_github=behind, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         log.error("vault pull failed: %s", detail)
