@@ -23,32 +23,6 @@ LOG_PATH = os.environ.get(
 )
 PATH_KEYS = ("file_path", "path", "notebook_path")
 
-# Which Claude account this session is signed in as (2026-12-06, Everett: "we
-# know exactly which account is submitting to the vault"). Read from Claude
-# Code's own sign-in record, so the machine says it, not the session. The tags
-# are the vault's account registry: A-ECL, A-EVC, A-CON in Chain of Custody -
-# Vault Protocol. The plan is recorded as read, beside the account, never as it.
-ACCOUNTS = {
-    "eclproductions71@gmail.com": "ECL",
-    "everett.christman@thechristmanaiproject.com": "EVC",
-    "contact@thechristmanaiproject.com": "CON",
-}
-
-
-def signed_in_account() -> dict:
-    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
-    path = os.path.join(cfg, ".claude.json") if cfg else os.path.expanduser("~/.claude.json")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            acct = json.load(fh).get("oauthAccount") or {}
-    except Exception:
-        return {"account": "unrecorded"}
-    email = str(acct.get("emailAddress") or "").strip().lower()
-    if not email:
-        return {"account": "unrecorded"}
-    return {"account": ACCOUNTS.get(email, "unregistered"), "account_email": email,
-            "plan": acct.get("planDisplayName")}
-
 
 def fingerprint(value) -> str:
     raw = json.dumps(value, sort_keys=True, default=str).encode("utf-8")
@@ -67,7 +41,6 @@ def main() -> None:
         "session_id": payload.get("session_id"),
         "cwd": payload.get("cwd"),
         "permission_mode": payload.get("permission_mode"),
-        **signed_in_account(),
     }
     if hook == "SessionStart":
         entry["source"] = payload.get("source")
